@@ -1,0 +1,16 @@
+data/
+cache/
+outputs/
+*.npy
+*.npz
+*.pt
+*.pth
+*.csv
+!results/
+!results/**/
+!results/**/*.csv
+*.log
+terminal_run_log.txt
+RUN_COMMANDS.txt
+__pycache__/
+.ipynb_checkpoints/

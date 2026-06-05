@@ -1,5 +1,0 @@
-metric,direction,Anchor-Guided Graph + Proposed Learner
-MAE,lower,0.29921629031499225
-CDF90,lower,0.5339788198471069
-TW,higher,0.9952446657993526
-KS,lower,0.06052284445890183

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AdaptivePangu-v2 label-ratio dual-head channel-charting/localization script.
+AGGC label-ratio dual-head channel-charting/localization script.
 
 Protocol
 --------
@@ -11,9 +11,9 @@ Protocol
   3) sparse-anchor coordinate MSE on direct/align_head.
 - No global loss, no temporal loss, no Sinkhorn loss.
 - No EMA, no top-k averaging, no affine/TPS calibration.
-- Model selection uses QuickEval direct raw MAE only.
+- Final evaluation is run once after the last training epoch.
 - Final evaluation reports only: MAE, CDF50, CDF90, CT, TW, KS.
-- Read the strict inductive AdaptivePangu-v2 cache: train/test are already split
+- Read the strict inductive Anchor-Pangu cache: train/test are already split
   before graph construction.
 - All train CSI participates in pair/local graph training.
 - Only the coordinate-label anchor MSE subset changes across label ratios.
@@ -27,6 +27,7 @@ import time
 import sys
 import random
 import warnings
+from pathlib import Path
 warnings.filterwarnings("ignore")
 
 import numpy as np
@@ -45,10 +46,33 @@ from torch.utils.data import Dataset, DataLoader
 # ============================================================
 # User config
 # ============================================================
-CACHE_DIR = os.environ.get("CACHE_DIR", "acc/geo/label_sensitive/data_anchor_pangu_64_clean_cf0x")
-OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/mnt/cjr/acc/geo/anchor_pangu_64_clean_cf0x")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CACHE_DIR = os.environ.get("CACHE_DIR", str(PROJECT_ROOT / "cache" / "aggc_cf0x"))
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR", str(PROJECT_ROOT / "outputs" / "aggc_cf0x_label_ratio"))
 EXTERNAL_GEODESIC_PATH = os.environ.get("EXTERNAL_GEODESIC_PATH", "")
 FIXED_LABEL_SOURCE_DIR = os.environ.get("FIXED_LABEL_SOURCE_DIR", "")
+
+
+def display_path(path):
+    if not path:
+        return "None"
+    try:
+        path_str = os.fspath(path)
+    except TypeError:
+        return "None"
+    if path_str.lower() == "nan":
+        return "None"
+    if path_str.startswith("<external_path>/"):
+        return path_str
+    project_prefixes = ("data/", "cache/", "outputs/", "scripts/", "results/")
+    if path_str.startswith(project_prefixes):
+        return path_str
+    path_obj = Path(path).expanduser().resolve()
+    try:
+        return str(path_obj.relative_to(PROJECT_ROOT))
+    except ValueError:
+        name = path_obj.name or "path"
+        return f"<external_path>/{name}"
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -65,13 +89,6 @@ ALL_LABEL_PROTOCOLS = [
     {"name": "label_005pct", "mode": "ratio", "value": 0.05},
     {"name": "label_001pct", "mode": "ratio", "value": 0.01},
     {"name": "label_64",     "mode": "count", "value": 64},
-    {"name": "label_32",     "mode": "count", "value": 32},
-    {"name": "label_16",     "mode": "count", "value": 16},
-    {"name": "label_8",      "mode": "count", "value": 8},
-    {"name": "label_4",      "mode": "count", "value": 4},
-    {"name": "label_2",      "mode": "count", "value": 2},
-    {"name": "label_1",      "mode": "count", "value": 1},
-    {"name": "label_0",      "mode": "count", "value": 0},
 ]
 LABEL_PROTOCOLS = list(ALL_LABEL_PROTOCOLS)
 _LABEL_FILTER = {x.strip() for x in os.environ.get("LABEL_PROTOCOL_FILTER", "").split(",") if x.strip()}
@@ -111,14 +128,16 @@ ANCHOR_START_EPOCH = 25
 ANCHOR_EVERY = 2
 ALPHA_ANCHOR = 0.02
 
-QUICK_EVAL_SIZE = 1500
-QUICK_EVAL_EVERY = 5
 BASELINE_METRIC_FRACTION = 0.20
 RESUME_SKIP_COMPLETED = os.environ.get("RESUME_SKIP_COMPLETED", "1") != "0"
 MERGE_EXISTING_RESULTS = os.environ.get("MERGE_EXISTING_RESULTS", "1") != "0"
-FINAL_EVAL_MODE = os.environ.get("FINAL_EVAL_MODE", "last").lower()  # last or best
-if FINAL_EVAL_MODE not in {"last", "best"}:
-    raise ValueError(f"Unsupported FINAL_EVAL_MODE={FINAL_EVAL_MODE}. Use 'last' or 'best'.")
+
+RESULT_COLUMNS = [
+    "label_protocol", "label_mode", "label_value", "seed", "label_count", "label_ratio",
+    "graph_anchor_count", "graph_anchor_included_count",
+    "method", "MAE", "CDF50", "CDF90", "CT", "TW", "KS",
+    "final_eval_epoch", "run_output_dir",
+]
 
 TARGET_GEO_MEDIAN = 5.0
 USE_FULL_Q30_MARGIN = True
@@ -153,20 +172,22 @@ def setup_run_logging(output_dir):
     sys.stdout = TeeLogger(sys.stdout, log_file)
     sys.stderr = TeeLogger(sys.stderr, log_file)
 
-    script_path = os.path.abspath(__file__) if "__file__" in globals() else "dual_head_direct_mainline_label_ratio_allcsi_3seed.py"
+    script_path = display_path(__file__) if "__file__" in globals() else "scripts/aggc_dual_head_anchor_label_ratio_allcsi_3seed.py"
+    output_display = display_path(output_dir)
     command_text = f"""# Recommended commands for this experiment
 
-python {script_path}
+# Run from the main_exp directory.
+python3 {script_path}
 
 # Optional shell-level logging:
-python {script_path} 2>&1 | tee {os.path.join(output_dir, "terminal_run_log_shell_tee.txt")}
+python3 {script_path} 2>&1 | tee {output_display}/terminal_run_log_shell_tee.txt
 
 # Key output files:
-# - {os.path.join(output_dir, "terminal_run_log.txt")}
-# - {os.path.join(output_dir, "history.csv")}
-# - {os.path.join(output_dir, "final_summary.csv")}
-# - {os.path.join(output_dir, "mainline_direct_results.csv")}
-# - {os.path.join(output_dir, "best_model.pt")}
+# - {output_display}/terminal_run_log.txt
+# - {output_display}/all_runs_results.csv
+# - {output_display}/summary_mean_std.csv
+# - {output_display}/<label_protocol>/seed_<seed>/history.csv
+# - {output_display}/<label_protocol>/seed_<seed>/mainline_direct_results.csv
 """
     with open(command_path, "w", encoding="utf-8") as f:
         f.write(command_text)
@@ -430,42 +451,6 @@ def local_graph_loss(pos_i, pos_j, idx_i, idx_j, train_geo, local_neighbors, mar
 
 
 # ============================================================
-# Evaluation during training
-# ============================================================
-@torch.no_grad()
-def quick_eval_embedding(model, csi_data, gt_pos, device="cuda", max_eval=3000):
-    model.eval()
-    N = len(csi_data)
-    sel = np.linspace(0, N - 1, min(max_eval, N)).astype(np.int64)
-
-    outs = []
-    for s in range(0, len(sel), 1024):
-        idx = sel[s:s + 1024]
-        x = torch.tensor(csi_data[idx], dtype=torch.complex64, device=device)
-        _, pred_pos = model(x, return_both=True)
-        outs.append(pred_pos.detach().cpu().numpy())
-
-    pred_direct = np.concatenate(outs, axis=0).astype(np.float32)
-    gt = gt_pos[sel].astype(np.float32)
-    row = evaluate_required_metrics(
-        "quick_direct_raw",
-        pred_direct,
-        gt,
-        metric_fraction=BASELINE_METRIC_FRACTION,
-        seed=DEFAULT_SEED,
-    )
-    return {
-        "direct_mae": row["MAE"],
-        "CDF50": row["CDF50"],
-        "CDF90": row["CDF90"],
-        "CT": row["CT"],
-        "TW": row["TW"],
-        "KS": row["KS"],
-    }
-
-
-
-# ============================================================
 # Label-budget experiment helpers
 # ============================================================
 def farthest_point_sampling_seeded(points, m, seed=42):
@@ -549,7 +534,7 @@ def select_label_indices(train_pos, protocol, seed, required_indices=None):
             "label_selection_info.json",
         )
         if not os.path.exists(info_path):
-            raise FileNotFoundError(f"Fixed label source not found: {info_path}")
+            raise FileNotFoundError(f"Fixed label source not found: {display_path(info_path)}")
         with open(info_path, "r", encoding="utf-8") as f:
             info = json.load(f)
         for key in (
@@ -580,8 +565,9 @@ def select_label_indices(train_pos, protocol, seed, required_indices=None):
     if m == 0:
         if REQUIRE_GRAPH_ANCHOR_LABELS and required_indices is not None and len(required_indices) > 0:
             raise ValueError(
-                "label_0 cannot include required graph anchors. Set REQUIRE_GRAPH_ANCHOR_LABELS=0 "
-                "for a network-anchor ablation on a fixed graph-anchor cache."
+                "A zero-label protocol cannot include required graph anchors. "
+                "Set REQUIRE_GRAPH_ANCHOR_LABELS=0 for a network-anchor ablation "
+                "on a fixed graph-anchor cache."
             )
         return np.array([], dtype=np.int64)
 
@@ -596,38 +582,6 @@ def select_label_indices(train_pos, protocol, seed, required_indices=None):
         rng = np.random.default_rng(seed)
         return np.sort(rng.choice(N, size=m, replace=False).astype(np.int64))
     raise ValueError(f"Unknown LABEL_SELECTION={LABEL_SELECTION}")
-
-
-@torch.no_grad()
-def quick_eval_embedding_for_seed(model, csi_data, gt_pos, device="cuda", max_eval=1500, metric_seed=42):
-    model.eval()
-    N = len(csi_data)
-    sel = np.linspace(0, N - 1, min(max_eval, N)).astype(np.int64)
-
-    outs = []
-    for s in range(0, len(sel), 1024):
-        idx = sel[s:s + 1024]
-        x = torch.tensor(csi_data[idx], dtype=torch.complex64, device=device)
-        _, pred_pos = model(x, return_both=True)
-        outs.append(pred_pos.detach().cpu().numpy())
-
-    pred_direct = np.concatenate(outs, axis=0).astype(np.float32)
-    gt = gt_pos[sel].astype(np.float32)
-    row = evaluate_required_metrics(
-        "quick_direct_raw",
-        pred_direct,
-        gt,
-        metric_fraction=BASELINE_METRIC_FRACTION,
-        seed=metric_seed,
-    )
-    return {
-        "direct_mae": row["MAE"],
-        "CDF50": row["CDF50"],
-        "CDF90": row["CDF90"],
-        "CT": row["CT"],
-        "TW": row["TW"],
-        "KS": row["KS"],
-    }
 
 
 def train_one_run(
@@ -711,10 +665,6 @@ def train_one_run(
     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=LR_MILESTONES, gamma=LR_GAMMA)
 
     history = []
-    best_quick_metric = float("inf")
-    best_quick_epoch = 0
-    best_model_path = os.path.join(run_output_dir, "best_model.pt")
-    best_model_info_path = os.path.join(run_output_dir, "best_model_info.json")
 
     for epoch in range(EPOCHS):
         model.train()
@@ -806,105 +756,9 @@ def train_one_run(
         log_parts.append(f"time={epoch_time:.2f}s")
         print(" | ".join(log_parts))
 
-        if ((epoch + 1) % QUICK_EVAL_EVERY == 0) or (epoch == 0) or ((epoch + 1) == EPOCHS):
-            quick = quick_eval_embedding_for_seed(
-                model,
-                test_csi,
-                test_pos,
-                DEVICE,
-                max_eval=QUICK_EVAL_SIZE,
-                metric_seed=run_seed,
-            )
-            rec.update({
-                "quick_direct_mae": quick["direct_mae"],
-                "quick_CDF50": quick["CDF50"],
-                "quick_CDF90": quick["CDF90"],
-                "quick_CT": quick["CT"],
-                "quick_TW": quick["TW"],
-                "quick_KS": quick["KS"],
-            })
-            print(
-                f"  [QuickEval/direct_raw] MAE={quick['direct_mae']:.4f}, "
-                f"CDF50={quick['CDF50']:.4f}, CDF90={quick['CDF90']:.4f}, "
-                f"CT={quick['CT']:.4f}, TW={quick['TW']:.4f}, KS={quick['KS']:.4f}"
-            )
-
-            current_metric = float(quick["direct_mae"])
-            if current_metric < best_quick_metric:
-                best_quick_metric = current_metric
-                best_quick_epoch = epoch + 1
-                best_payload = {
-                    "epoch": epoch + 1,
-                    "candidate": "raw",
-                    "metric_name": "quick_direct_raw_mae",
-                    "metric_value": best_quick_metric,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict(),
-                    "quick": quick,
-                    "label_info": {k: v for k, v in label_info.items() if k != "label_indices"},
-                    "config": {
-                        "epochs": EPOCHS,
-                        "batch_size": BATCH_SIZE,
-                        "pairs_per_epoch": PAIRS_PER_EPOCH,
-                        "label_batch_size": LABEL_BATCH_SIZE,
-                        "label_selection": LABEL_SELECTION,
-                        "require_graph_anchor_labels": REQUIRE_GRAPH_ANCHOR_LABELS,
-                        "local_k": LOCAL_K,
-                        "local_pos_per_sample": LOCAL_POS_PER_SAMPLE,
-                        "local_neg_per_sample": LOCAL_NEG_PER_SAMPLE,
-                        "local_loss_every": LOCAL_LOSS_EVERY,
-                        "alpha_local": ALPHA_LOCAL,
-                        "alpha_anchor": ALPHA_ANCHOR,
-                        "anchor_start_epoch": ANCHOR_START_EPOCH,
-                        "lr_milestones": LR_MILESTONES,
-                        "quick_eval_size": QUICK_EVAL_SIZE,
-                        "quick_eval_every": QUICK_EVAL_EVERY,
-                        "final_eval_mode": FINAL_EVAL_MODE,
-                        "final_protocol": "direct_raw_only_all_train_csi_label_budget",
-                    },
-                }
-                torch.save(best_payload, best_model_path)
-                with open(best_model_info_path, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "epoch": best_quick_epoch,
-                        "candidate": "raw",
-                        "metric_name": "quick_direct_raw_mae",
-                        "metric_value": best_quick_metric,
-                        "best_model_path": best_model_path,
-                        "label_protocol": protocol["name"],
-                        "seed": int(run_seed),
-                        "label_count": label_count,
-                        "label_ratio": label_ratio,
-                    }, f, ensure_ascii=False, indent=2)
-                print(
-                    f"  [BestModel] updated: epoch={best_quick_epoch}, "
-                    f"quick_direct_raw_mae={best_quick_metric:.4f}, saved_to={best_model_path}"
-                )
-
-    # Final evaluation.  For fair label-budget comparisons, the default is the
-    # last epoch model; best-checkpoint mode is kept only as an explicit option.
+    # Final evaluation on the full test set after the last training epoch.
     final_eval_epoch = int(EPOCHS)
-    if FINAL_EVAL_MODE == "best" and os.path.exists(best_model_path):
-        best_ckpt = torch.load(best_model_path, map_location=DEVICE)
-        model.load_state_dict(best_ckpt["model_state_dict"])
-        final_eval_epoch = int(best_ckpt.get("epoch", best_quick_epoch))
-        print(
-            f"\n[FinalEvalMode=best][{protocol['name']}][seed={run_seed}] loaded checkpoint: "
-            f"epoch={final_eval_epoch}, "
-            f"quick_direct_mae={best_ckpt.get('metric_value', best_quick_metric):.4f}"
-        )
-    elif FINAL_EVAL_MODE == "best":
-        print(
-            f"\n[FinalEvalMode=best][Warning][{protocol['name']}][seed={run_seed}] "
-            "No best_model.pt found; final uses last epoch."
-        )
-    else:
-        print(
-            f"\n[FinalEvalMode=last][{protocol['name']}][seed={run_seed}] "
-            f"using retained epoch={final_eval_epoch} model. "
-            f"best_quick_epoch={best_quick_epoch}, best_quick_direct_mae={best_quick_metric:.4f}"
-        )
+    print(f"\n[FinalEval][{protocol['name']}][seed={run_seed}] epoch={final_eval_epoch}")
 
     direct_test = predict_direct_positions(model, test_csi, DEVICE, chunk=1024)
     final_row = evaluate_required_metrics(
@@ -923,20 +777,11 @@ def train_one_run(
         "label_ratio": label_ratio,
         "graph_anchor_count": required_anchor_count,
         "graph_anchor_included_count": included_anchor_count,
-        "final_eval_mode": FINAL_EVAL_MODE,
         "final_eval_epoch": int(final_eval_epoch),
-        "best_quick_epoch": int(best_quick_epoch),
-        "best_quick_direct_mae": float(best_quick_metric),
-        "run_output_dir": run_output_dir,
+        "run_output_dir": display_path(run_output_dir),
     })
 
-    results_df = pd.DataFrame([final_row], columns=[
-        "label_protocol", "label_mode", "label_value", "seed", "label_count", "label_ratio",
-        "graph_anchor_count", "graph_anchor_included_count",
-        "method", "MAE", "CDF50", "CDF90", "CT", "TW", "KS",
-        "final_eval_mode", "final_eval_epoch",
-        "best_quick_epoch", "best_quick_direct_mae", "run_output_dir",
-    ])
+    results_df = pd.DataFrame([final_row], columns=RESULT_COLUMNS)
     results_df.to_csv(os.path.join(run_output_dir, "mainline_direct_results.csv"), index=False)
     pd.DataFrame(history).to_csv(os.path.join(run_output_dir, "history.csv"), index=False)
     np.save(os.path.join(run_output_dir, "direct_raw.npy"), direct_test)
@@ -958,7 +803,7 @@ def load_inductive_cache():
     if missing:
         raise FileNotFoundError(
             "The selected CACHE_DIR does not look like a strict inductive cache. "
-            f"CACHE_DIR={CACHE_DIR}, missing={missing}"
+            f"CACHE_DIR={display_path(CACHE_DIR)}, missing={missing}"
         )
 
     train_csi = np.array(np.load(os.path.join(CACHE_DIR, "csi_time_domain_train.npy"), mmap_mode="r"), dtype=np.complex64)
@@ -988,7 +833,7 @@ def load_inductive_cache():
     if REQUIRE_GRAPH_ANCHOR_LABELS and graph_anchor_indices.size == 0:
         raise FileNotFoundError(
             "REQUIRE_GRAPH_ANCHOR_LABELS=1 but cache metadata has no adaptive_pangu_info.anchor_indices. "
-            f"metadata_path={metadata_path}"
+            f"metadata_path={display_path(metadata_path)}"
         )
     if graph_anchor_indices.size > 0:
         if np.any(graph_anchor_indices < 0) or np.any(graph_anchor_indices >= len(train_pos)):
@@ -1001,14 +846,14 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     terminal_log_path, command_file_path = setup_run_logging(OUTPUT_DIR)
 
-    print("========== RUN: AdaptivePangu-v2 label-ratio all-train-CSI 3-seed raw-only inductive ==========")
-    print("[RUNNING_FILE]", __file__)
-    print("[OUTPUT_DIR]", OUTPUT_DIR)
-    print("[TERMINAL_LOG]", terminal_log_path)
-    print("[COMMAND_FILE]", command_file_path)
-    print("[CACHE_DIR]", CACHE_DIR)
-    print("[EXTERNAL_GEODESIC_PATH]", EXTERNAL_GEODESIC_PATH or "None")
-    print("[FIXED_LABEL_SOURCE_DIR]", FIXED_LABEL_SOURCE_DIR or "None")
+    print("========== RUN: AGGC label-ratio all-train-CSI 3-seed raw-only inductive ==========")
+    print("[RUNNING_FILE]", display_path(__file__))
+    print("[OUTPUT_DIR]", display_path(OUTPUT_DIR))
+    print("[TERMINAL_LOG]", display_path(terminal_log_path))
+    print("[COMMAND_FILE]", display_path(command_file_path))
+    print("[CACHE_DIR]", display_path(CACHE_DIR))
+    print("[EXTERNAL_GEODESIC_PATH]", display_path(EXTERNAL_GEODESIC_PATH))
+    print("[FIXED_LABEL_SOURCE_DIR]", display_path(FIXED_LABEL_SOURCE_DIR))
     print("[CONFIG] active_losses = pair + local + label-coordinate-anchor")
     print("[CONFIG] all_train_CSI_participates = True")
     print("[CONFIG] label_protocols =", LABEL_PROTOCOLS)
@@ -1026,13 +871,12 @@ def main():
     print("[CONFIG] ANCHOR_START_EPOCH =", ANCHOR_START_EPOCH)
     print("[CONFIG] RESUME_SKIP_COMPLETED =", RESUME_SKIP_COMPLETED)
     print("[CONFIG] MERGE_EXISTING_RESULTS =", MERGE_EXISTING_RESULTS)
-    print("[CONFIG] FINAL_EVAL_MODE =", FINAL_EVAL_MODE)
 
     train_csi, train_pos, train_geo, test_csi, test_pos, graph_anchor_indices, cache_metadata = load_inductive_cache()
-    print(f"[Cache] loaded strict inductive cache from {CACHE_DIR}")
+    print(f"[Cache] loaded strict inductive cache from {display_path(CACHE_DIR)}")
     print(f"[Split] train={len(train_csi)}, test={len(test_csi)}")
     print(f"[GraphAnchors] count={len(graph_anchor_indices)}, first10={graph_anchor_indices[:10].tolist()}")
-    print("[LeakageCheck] pair/local geodesic is train-only. Test CSI is used only for QuickEval/final evaluation.")
+    print("[LeakageCheck] pair/local geodesic is train-only. Test CSI is used only for final evaluation.")
 
     valid_geo = train_geo[np.isfinite(train_geo) & (train_geo > 0)]
     if len(valid_geo) == 0:
@@ -1051,8 +895,12 @@ def main():
         return (
             str(row.get("label_protocol")),
             int(row.get("seed")),
-            str(row.get("final_eval_mode", FINAL_EVAL_MODE)).lower(),
         )
+
+    def clean_result_row(row):
+        cleaned = {col: row.get(col) for col in RESULT_COLUMNS}
+        cleaned["run_output_dir"] = display_path(cleaned.get("run_output_dir"))
+        return cleaned
 
     all_csv = os.path.join(OUTPUT_DIR, "all_runs_results.csv")
     rows_by_key = {}
@@ -1061,8 +909,8 @@ def main():
     if MERGE_EXISTING_RESULTS and os.path.exists(merge_source_csv):
         existing_df = pd.read_csv(merge_source_csv)
         for row in existing_df.to_dict("records"):
-            rows_by_key[result_key(row)] = row
-        print(f"[MergeExisting] loaded {len(rows_by_key)} rows from {merge_source_csv}")
+            rows_by_key[result_key(row)] = clean_result_row(row)
+        print(f"[MergeExisting] loaded {len(rows_by_key)} rows from {display_path(merge_source_csv)}")
 
     t0 = time.time()
     for protocol in LABEL_PROTOCOLS:
@@ -1073,18 +921,12 @@ def main():
                 prev = pd.read_csv(result_path)
                 if len(prev) > 0:
                     row = prev.iloc[0].to_dict()
-                    prev_mode = str(row.get("final_eval_mode", "best")).lower()
-                    if prev_mode == FINAL_EVAL_MODE:
-                        rows_by_key[result_key(row)] = row
-                        print(f"[Resume] skip completed protocol={protocol['name']} seed={run_seed}: {result_path}")
-                        pd.DataFrame(list(rows_by_key.values())).to_csv(os.path.join(OUTPUT_DIR, "all_runs_results_partial.csv"), index=False)
-                        continue
-                    print(
-                        f"[Resume] existing result has final_eval_mode={prev_mode}; "
-                        f"rerun with final_eval_mode={FINAL_EVAL_MODE}: {result_path}"
-                    )
+                    rows_by_key[result_key(row)] = clean_result_row(row)
+                    print(f"[Resume] skip completed protocol={protocol['name']} seed={run_seed}: {display_path(result_path)}")
+                    pd.DataFrame(list(rows_by_key.values())).to_csv(os.path.join(OUTPUT_DIR, "all_runs_results_partial.csv"), index=False)
+                    continue
             print("\n" + "=" * 100)
-            print(f"[RunStart] protocol={protocol['name']} seed={run_seed} output={run_dir}")
+            print(f"[RunStart] protocol={protocol['name']} seed={run_seed} output={display_path(run_dir)}")
             print("=" * 100)
             row = train_one_run(
                 run_output_dir=run_dir,
@@ -1099,10 +941,10 @@ def main():
                 local_margin=local_margin,
                 graph_anchor_indices=graph_anchor_indices,
             )
-            rows_by_key[result_key(row)] = row
+            rows_by_key[result_key(row)] = clean_result_row(row)
             pd.DataFrame(list(rows_by_key.values())).to_csv(os.path.join(OUTPUT_DIR, "all_runs_results_partial.csv"), index=False)
 
-    all_df = pd.DataFrame(list(rows_by_key.values()))
+    all_df = pd.DataFrame(list(rows_by_key.values()), columns=RESULT_COLUMNS)
     all_df.to_csv(all_csv, index=False)
 
     metric_cols = ["MAE", "CDF50", "CDF90", "CT", "TW", "KS"]
@@ -1136,8 +978,8 @@ def main():
     for col in metric_cols:
         display_cols.extend([f"{col}_mean", f"{col}_std"])
     print(summary_df[display_cols].to_string(index=False))
-    print(f"\nSaved all run results to: {all_csv}")
-    print(f"Saved mean/std summary to: {summary_csv}")
+    print(f"\nSaved all run results to: {display_path(all_csv)}")
+    print(f"Saved mean/std summary to: {display_path(summary_csv)}")
     print(f"Total runtime: {time.time() - t0:.2f}s")
 
 

@@ -1,55 +1,154 @@
-# AGGC Main Experiment Code
+# AGGC: Anchor-Guided Geodesic Charting for Few-Label CSI Indoor Localization
 
-This folder is a clean AGGC-only code snapshot for the main cf0x label-ratio
-experiment.
+This repository provides the main cache-building and training scripts for the
+AGGC experiments.
 
-The AGGC result used in `result_view/exp1` and the best ablation column in
-`result_view/exp3` is:
+The lightweight reference table in `results/aggc/paper_key_numbers.csv`
+corresponds to the AGGC MAE results in Exp. 1.
 
-- method: `Anchor-Guided Graph + Proposed Learner`
-- protocol: `label_010pct`
-- coordinate-supervision anchors: `1680`
-- 3-seed MAE: `0.29921629031499225 m`
+The protocol is strictly inductive: the train/test split is performed before
+graph construction, and test CSI is never used when computing the graph geodesic
+prior.
+
+Run all commands from this directory:
+
+```bash
+cd acc/geo/main_exp
+```
+
+The scripts assume they are located under `main_exp/scripts/`.
+
+## Layout
+
+```text
+main_exp/
+  scripts/                         # cache and training scripts
+  data/dichasus_cf0x/              # user-provided raw data
+  cache/aggc_cf0x/                 # generated cache files
+  outputs/aggc_cf0x_label_ratio/   # generated training outputs
+```
+
+Large data, cache, and training-output files should be ignored by git.
+
+## Requirements
+
+Use Python 3 with:
+
+```text
+numpy pandas matplotlib scipy scikit-learn tqdm tensorflow torch
+```
+
+A CUDA GPU is recommended for training.
+
+## Prepare Data
+
+The DICHASUS cf0x data are publicly available. Download the raw files and place
+them in `data/dichasus_cf0x/`:
+
+```text
+dichasus-cf02.tfrecords
+dichasus-cf03.tfrecords
+dichasus-cf04.tfrecords
+reftx-offsets-dichasus-cf02.json
+reftx-offsets-dichasus-cf03.json
+reftx-offsets-dichasus-cf04.json
+```
 
 ## Scripts
 
-- `scripts/aggc_cache_anchor_pangu_64_clean_cf0x.py`
-  - Builds the train-only AGGC graph/cache with 64 graph-stage anchors.
-- `scripts/aggc_dual_head_anchor_label_ratio_allcsi_3seed.py`
-  - Trains/evaluates the AGGC proposed learner across label budgets.
-  - Writes `all_runs_results.csv` and `summary_mean_std.csv`.
-- `scripts/plot_aggc_mae_label_curve.py`
-  - Recomputes AGGC mean/std metrics from `results/aggc/all_runs_results.csv`.
-  - Redraws the MAE-vs-anchor curve.
-  - Exports the `label_010pct` best ablation column.
+`aggc_cache_anchor_pangu_64_clean_cf0x.py` builds the train-only graph-distance
+cache.
 
-## Lightweight Result Check
+`aggc_dual_head_anchor_label_ratio_allcsi_3seed.py` trains the dual-head AGGC
+localization model using the generated cache.
 
-The lightweight AGGC records are kept under `results/aggc/`:
+Anchor-Pangu refers to the graph-distance cache construction module, while AGGC
+refers to the full few-label localization framework.
 
-- `all_runs_results.csv`: per-seed AGGC results produced by the AGGC training script.
-- `summary_mean_std_reference.csv`: original AGGC summary used by `result_view/exp1`.
-- `summary_mean_std_recomputed.csv`: regenerated from `all_runs_results.csv`.
-- `aggc_mae_label_curve.csv`: MAE-vs-anchor curve data.
-- `aggc_mae_label_curve.svg`: regenerated MAE-vs-anchor curve.
-- `aggc_label10_ablation_best_column.csv`: regenerated best ablation column for 10% anchors.
-
-Regenerate the curve and 10% ablation column:
+## 1. Build Cache
 
 ```bash
-python3 acc/geo/main_exp/scripts/plot_aggc_mae_label_curve.py
+python3 scripts/aggc_cache_anchor_pangu_64_clean_cf0x.py
 ```
 
-Reproduce only the 10% anchor training/evaluation run:
+The cache is written to `cache/aggc_cf0x/`. Key files include:
+
+```text
+csi_time_domain_train.npy
+groundtruth_positions_train.npy
+geodesic_soft_peak_train.npy
+csi_time_domain_test.npy
+groundtruth_positions_test.npy
+metadata_adaptive_pangu_v2.json
+```
+
+## 2. Run Training
 
 ```bash
-CACHE_DIR=acc/geo/label_sensitive/data_anchor_pangu_64_clean_cf0x \
-OUTPUT_DIR=acc/geo/main_exp/results/aggc_run_reproduce \
+python3 scripts/aggc_dual_head_anchor_label_ratio_allcsi_3seed.py
+```
+
+By default, the script runs seeds `29,31,42` with these coordinate-anchor
+budgets:
+
+```text
+label_100pct, label_050pct, label_010pct, label_005pct, label_001pct, label_64
+```
+
+Training outputs are written to `outputs/aggc_cf0x_label_ratio/`. Key files
+include:
+
+```text
+all_runs_results.csv
+summary_mean_std.csv
+<label_protocol>/seed_<seed>/history.csv
+<label_protocol>/seed_<seed>/mainline_direct_results.csv
+```
+
+## Useful Overrides
+
+```bash
+DATA_ROOT=...       # raw data directory
+CACHE_DIR=...      # cache directory
+OUTPUT_DIR=...     # training output directory
+SEEDS=29,31,42
+LABEL_PROTOCOL_FILTER=label_010pct
+```
+
+Example single-protocol run:
+
+```bash
+CACHE_DIR=cache/aggc_cf0x \
+OUTPUT_DIR=outputs/aggc_cf0x_label10 \
 LABEL_PROTOCOL_FILTER=label_010pct \
 SEEDS=29,31,42 \
-FINAL_EVAL_MODE=last \
-python3 acc/geo/main_exp/scripts/aggc_dual_head_anchor_label_ratio_allcsi_3seed.py
+python3 scripts/aggc_dual_head_anchor_label_ratio_allcsi_3seed.py
 ```
 
-Large artifacts such as checkpoints, numpy arrays, cached datasets, and raw CSI
-data are not copied here.
+## Small-Scale Sanity Check
+
+```bash
+MAX_SAMPLES_AFTER_SHARD=1000 python3 scripts/aggc_cache_anchor_pangu_64_clean_cf0x.py
+EPOCHS=2 LABEL_PROTOCOL_FILTER=label_010pct SEEDS=29 python3 scripts/aggc_dual_head_anchor_label_ratio_allcsi_3seed.py
+```
+
+## Suggested `.gitignore`
+
+```text
+data/
+cache/
+outputs/
+*.npy
+*.npz
+*.pt
+*.pth
+*.csv
+*.log
+terminal_run_log.txt
+RUN_COMMANDS.txt
+__pycache__/
+.ipynb_checkpoints/
+!results/
+!results/**/
+!results/**/*.csv
+```

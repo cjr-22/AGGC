@@ -22,6 +22,9 @@ Graph construction is train-only:
                      max(lambda_ij * sqrt(rho_i*rho_j),
                          sqrt(gamma_i*gamma_j) * |dt|))
 
+The train/test split is performed before graph construction to ensure a strict
+inductive protocol.
+
 The cache is compatible with the dual-head training scripts:
   - csi_time_domain_train.npy
   - groundtruth_positions_train.npy
@@ -37,6 +40,7 @@ import multiprocessing as mp
 import os
 import time
 import warnings
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 warnings.filterwarnings("ignore")
@@ -54,7 +58,32 @@ from tqdm.auto import tqdm
 # =============================================================================
 # Config
 # =============================================================================
-DATA_ROOT = os.environ.get("DATA_ROOT", "/mnt/cjr/acc/dichasus_cf0x")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def display_path(path):
+    if not path:
+        return "None"
+    try:
+        path_str = os.fspath(path)
+    except TypeError:
+        return "None"
+    if path_str.lower() == "nan":
+        return "None"
+    if path_str.startswith("<external_path>/"):
+        return path_str
+    project_prefixes = ("data/", "cache/", "outputs/", "scripts/", "results/")
+    if path_str.startswith(project_prefixes):
+        return path_str
+    path_obj = Path(path).expanduser().resolve()
+    try:
+        return str(path_obj.relative_to(PROJECT_ROOT))
+    except ValueError:
+        name = path_obj.name or "path"
+        return f"<external_path>/{name}"
+
+
+DATA_ROOT = os.environ.get("DATA_ROOT", str(PROJECT_ROOT / "data" / "dichasus_cf0x"))
 INPUTPATHS = [
     {
         "tfrecords": os.path.join(DATA_ROOT, "dichasus-cf02.tfrecords"),
@@ -69,7 +98,7 @@ INPUTPATHS = [
         "offsets": os.path.join(DATA_ROOT, "reftx-offsets-dichasus-cf04.json"),
     },
 ]
-CACHE_DIR = os.environ.get("CACHE_DIR", "/mnt/cjr/acc/anchor_pangu_64_clean_cf0x")
+CACHE_DIR = os.environ.get("CACHE_DIR", str(PROJECT_ROOT / "cache" / "aggc_cf0x"))
 
 SHARD_NUM = int(os.environ.get("SHARD_NUM", "4"))
 SHARD_INDEX = int(os.environ.get("SHARD_INDEX", "0"))
@@ -716,14 +745,14 @@ def main():
     os.makedirs(CACHE_DIR, exist_ok=True)
     for item in INPUTPATHS:
         if not os.path.exists(item["tfrecords"]):
-            raise FileNotFoundError(item["tfrecords"])
+            raise FileNotFoundError(display_path(item["tfrecords"]))
         if not os.path.exists(item["offsets"]):
-            raise FileNotFoundError(item["offsets"])
+            raise FileNotFoundError(display_path(item["offsets"]))
 
     print("=" * 100)
     print("Clean Anchor-Pangu 64 cache builder")
     print("=" * 100)
-    print("[CACHE_DIR]", CACHE_DIR)
+    print("[CACHE_DIR]", display_path(CACHE_DIR))
 
     if TAP_MODE == "adaptive":
         tap_start, tap_stop, tap_info = estimate_adaptive_tap_window(
@@ -772,8 +801,8 @@ def main():
         "method": "Clean Anchor-Pangu 64 graph cache: local gamma + rho lower bound + proxy gate",
         "important_note": "Simplified downstream-oriented mainline; train-only graph; 64 train-coordinate anchors calibrate local gamma/proxy gating and are part of graph-stage supervision metadata.",
         "config": {
-            "DATA_ROOT": DATA_ROOT,
-            "CACHE_DIR": CACHE_DIR,
+            "DATA_ROOT": display_path(DATA_ROOT),
+            "CACHE_DIR": display_path(CACHE_DIR),
             "SHARD_NUM": SHARD_NUM,
             "SHARD_INDEX": SHARD_INDEX,
             "MAX_SAMPLES_AFTER_SHARD": MAX_SAMPLES_AFTER_SHARD,
@@ -804,7 +833,7 @@ def main():
 
     print("[Connectivity]", json.dumps(connectivity, indent=2, ensure_ascii=False))
     print("[Diagnostics]", json.dumps(diagnostics, indent=2, ensure_ascii=False))
-    print("[Saved]", CACHE_DIR)
+    print("[Saved]", display_path(CACHE_DIR))
 
 
 if __name__ == "__main__":
