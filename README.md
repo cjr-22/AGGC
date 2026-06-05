@@ -22,8 +22,8 @@ The scripts assume they are located under scripts/.
 
 ```text
 AGGC/
-  results/aggc/
   scripts/                         # cache and training scripts
+  results/aggc/                    # lightweight reference results
   data/dichasus_cf0x/              # user-provided raw data
   cache/aggc_cf0x/                 # generated cache files
   outputs/aggc_cf0x_label_ratio/   # generated training outputs
