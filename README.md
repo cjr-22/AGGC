@@ -13,15 +13,16 @@ prior.
 Run all commands from this directory:
 
 ```bash
-cd acc/geo/main_exp
+cd AGGC
 ```
 
-The scripts assume they are located under `main_exp/scripts/`.
+The scripts assume they are located under scripts/.
 
 ## Layout
 
 ```text
-main_exp/
+AGGC/
+  results/aggc/
   scripts/                         # cache and training scripts
   data/dichasus_cf0x/              # user-provided raw data
   cache/aggc_cf0x/                 # generated cache files
